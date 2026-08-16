@@ -1,0 +1,939 @@
+---
+title: "Climate-Driven Mortality - R analysis code"
+subtitle: "Code deliverable accompanying the thesis. Every R result in the report, except dataset construction and the replication of the four articles on their own data."
+author: "Jean-Baptiste Hontoir"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+    df_print: paged
+    code_folding: show
+    fig_width: 9
+    fig_height: 5
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, warning = FALSE, message = FALSE,
+  cache = TRUE, cache.lazy = FALSE, autodep = TRUE,
+  fig.align = "center"
+)
+```
+
+# What this document is {-}
+
+This notebook runs the analysis code behind the thesis. Two things are
+deliberately **not** here, and both are stated in the request that produced this
+deliverable:
+
+* **Dataset construction.** The consolidated datasets are shipped ready-made in
+  `data/`. The scripts that built them from the raw INSEE, Eurostat, Copernicus
+  and SEDAC archives (~57 GB) are in `R/provenance/`, shown but never executed.
+* **Replication of the four articles on their own data.** Min et al. (2025) on
+  the Eurostat cities, Robben & Barigou (2025), and the So et al. (2026) Stage-1
+  baseline are reproductions of published results and are omitted. What remains
+  is the work the thesis reports as its own.
+
+Everything below therefore runs from `data/` alone. No raw climate archive, no
+network access, and — with one flagged exception — no third-party code.
+
+```{r preamble, cache=FALSE}
+## ---- Paths ----------------------------------------------------------------
+# Resolve the deliverable root whether the notebook is knit from inside
+# code_deliverable/ or from its parent.
+ROOT <- local({
+  here <- normalizePath(".", winslash = "/")
+  if (file.exists(file.path(here, "data", "Df_nuts2_final.txt"))) here
+  else normalizePath("code_deliverable", winslash = "/")
+})
+knitr::opts_knit$set(root.dir = ROOT)
+
+DATA  <- file.path(ROOT, "data")
+RDIR  <- file.path(ROOT, "R")
+CACHE <- file.path(ROOT, "cache")
+MREF  <- file.path(ROOT, "manifest_ref")
+OUT   <- file.path(ROOT, "out")
+for (d in c(CACHE, OUT, file.path(ROOT, "verify"))) dir.create(d, showWarnings = FALSE)
+
+## ---- Capability flags ------------------------------------------------------
+# Each gated stage runs when its input is present and otherwise prints the
+# reference value from manifest_ref/ under an explicit "not re-executed" banner,
+# so a missing optional input never silently removes a result.
+SHP <- file.path(DATA, "geo", "NUTS_RG_20M_2021_3035.shp")
+have_shp <- file.exists(SHP)
+
+# R-side neural nets. TensorFlow does not support this host's system Python, so
+# the backend lives in a separate interpreter; point RETICULATE_PYTHON at it.
+have_keras <- requireNamespace("keras3", quietly = TRUE) &&
+  requireNamespace("tensorflow", quietly = TRUE) &&
+  tryCatch(tensorflow::tf_version() >= "2.0", error = function(e) FALSE)
+
+# Extension E2 refits the LC-NB baseline on six history lengths and is the only
+# included analysis needing the article authors' engine, which is not
+# redistributed here. Set THESIS_REPO_DL to a clone to run it.
+REPO_DL <- Sys.getenv("THESIS_REPO_DL", "")
+have_repo_dl <- nzchar(REPO_DL) &&
+  file.exists(file.path(REPO_DL, "Functions", "wLC-NB.R"))
+
+# The raw INSEE death records (~500 MB) behind sections 1-5 of the 1997 audit.
+INSEE_DIR <- Sys.getenv("INSEE_DECES_DIR", "")
+have_insee <- nzchar(INSEE_DIR) && dir.exists(INSEE_DIR)
+
+# Long optional stages, off by default (see README).
+RUN_SEED_STUDY <- as.logical(Sys.getenv("RUN_SEED_STUDY", "FALSE"))
+
+suppressMessages({
+  library(data.table); library(dplyr); library(tidyr)
+  library(lubridate); library(ggplot2)
+})
+theme_set(theme_minimal(base_size = 12))
+
+## ---- Reference values from the report --------------------------------------
+# manifest_ref/ is a frozen copy of the manifest the thesis text is anchored to:
+# every number printed in the PDF carries a "% src:" comment pointing into it.
+mref <- function(f) fread(file.path(MREF, f))
+
+# Render a stored reference table when a stage cannot be re-executed here.
+not_run <- function(what, file, keys = NULL) {
+  d <- mref(file)
+  if (!is.null(keys)) d <- d[key %in% keys]
+  cat(sprintf("\n*** NOT RE-EXECUTED HERE - requires %s.\n", what),
+      sprintf("*** The values below are the report's, read from manifest_ref/%s.\n\n", file))
+  knitr::kable(d, caption = paste("Reference values (not re-computed):", file))
+}
+
+flags <- data.frame(
+  input = c("NUTS shapefile (data/geo/)", "keras3 + TensorFlow backend",
+            "upstream LC-NB engine (THESIS_REPO_DL)",
+            "raw INSEE records (INSEE_DECES_DIR)", "5-seed deep study (RUN_SEED_STUDY)"),
+  available = c(have_shp, have_keras, have_repo_dl, have_insee, RUN_SEED_STUDY)
+)
+knitr::kable(flags, caption = "Capability flags. Unavailable stages fall back to manifest_ref/.")
+```
+
+```{r env-record, cache=FALSE}
+# Recorded so a reader can tell which machine produced these numbers. XGBoost's
+# histogram reduction order depends on the thread count, so it is pinned here.
+XGB_NTHREAD_USED <- as.integer(Sys.getenv("XGB_NTHREAD", unset = parallel::detectCores()))
+env <- list(
+  r_version   = R.version.string,
+  rng_kind    = paste(RNGkind(), collapse = "/"),
+  xgb_nthread = XGB_NTHREAD_USED,
+  keras       = have_keras,
+  tf_version  = if (have_keras) as.character(tensorflow::tf_version()) else NA_character_,
+  packages    = sapply(c("data.table","dlnm","xgboost","scoringRules","sf","terra","spdep"),
+                       function(p) as.character(packageVersion(p)))
+)
+writeLines(jsonlite::toJSON(env, auto_unbox = TRUE, pretty = TRUE),
+           file.path(ROOT, "verify", "env.json"))
+str(env)
+```
+
+# Data integrity checks
+
+Before anything is fitted, the shipped panels are asserted against each study's
+specification. Every check is a `stopifnot()`, so a mismatch stops the knit.
+
+```{r verify-preprocessing}
+source(file.path(RDIR, "00_verify_preprocessing.R"))
+vres <- verify_preprocessing(pp = DATA)
+knitr::kable(vres, caption = "Panel consistency checks (all must PASS).")
+stopifnot(all(vres$status == "PASS"))
+```
+
+The R and Python sides must also see byte-identical panels. The sliced benchmark
+exists both as an `.rds` (read by R) and a `.csv` (read by the notebook in the
+GPU container); they have drifted apart once before, which would make the two
+notebooks silently disagree about the same data.
+
+```{r verify-panels}
+same_panel <- function(rds, csv) {
+  a <- as.data.frame(readRDS(file.path(DATA, rds)))
+  b <- as.data.frame(fread(file.path(DATA, csv)))
+  isTRUE(all.equal(a, b, tolerance = 1e-9, check.attributes = FALSE))
+}
+pan <- data.frame(
+  pair  = c("bench_data.rds vs bench_data_area.csv",
+            "bench_data_popw.rds vs bench_data_popw.csv"),
+  match = c(same_panel("bench_data.rds", "bench_data_area.csv"),
+            same_panel("bench_data_popw.rds", "bench_data_popw.csv")))
+knitr::kable(pan, caption = "R and Python read the same sliced panel.")
+stopifnot(all(pan$match))
+```
+
+# Descriptive statistics of the panel
+
+The headline panel-size, seasonality, regional-temperature and 2003-heatwave
+numbers behind Chapter 1 and the data chapter, computed from the consolidated
+datasets already in `data/` (no raw INSEE archive needed).
+
+```{r data-descriptives}
+source(file.path(RDIR, "data_descriptives.R"))
+dd <- run_data_descriptives(ROOT)
+knitr::kable(dd, caption = "Descriptive statistics behind Chapter 1 and Chapter 3.")
+```
+
+# The summer-1997 INSEE artefact
+
+French weekly deaths collapse in the summer of 1997. The thesis shows this is a
+**loss of records**, not a displacement of death dates, and repairs it inside the
+Lee–Carter fit rather than deleting the weeks. The section below is what sets the
+mask boundaries: the trough opens at ISO week 23 and has closed by week 34.
+
+```{r art1997-weekly}
+source(file.path(RDIR, "artefact_1997_audit.R"))
+a97 <- audit_1997_weekly(file.path(DATA, "deaths_weekly_reg12.rds"))
+knitr::kable(a97, caption = "Weekly evidence for the 1997 mask window (ISO weeks 23-33).")
+```
+
+Sections 1–5 of the audit — the annual total by date of death, the monthly
+profile, retention by department, and the duplicate batch that makes a raw count
+misleading — need the raw INSEE record files, which are not part of this
+deliverable.
+
+```{r art1997-raw, eval=have_insee}
+knitr::kable(audit_1997_raw(INSEE_DIR),
+             caption = "Raw-record evidence that the deaths are absent, not displaced.")
+```
+
+```{r art1997-raw-note, eval=!have_insee, results='asis'}
+not_run("the raw INSEE death records (~500 MB, set INSEE_DECES_DIR)",
+        "artefact_1997.csv",
+        keys = grep("^(raw|dep|file97)", mref("artefact_1997.csv")$key, value = TRUE))
+```
+
+# Temperature and mortality over France: the UTCI DLNM
+
+Min et al. model mortality against the Universal Thermal Climate Index through a
+distributed-lag non-linear model. Their own analysis covers three Mediterranean
+cities and is not reproduced here; this is the thesis's adaptation of the method
+to the twelve French régions, 1998–2013, using an approximate UTCI computed from
+ERA5 (see `R/provenance/ch1_france_utci.R` for how `data/france_utci_weekly.rds`
+was derived).
+
+```{r ch1-france, eval=file.exists(file.path(DATA, "france_utci_weekly.rds"))}
+source(file.path(RDIR, "ch1_france_dlnm.R"))
+mort <- load_france_mortality()
+lc   <- fit_france_lc(mort, reg = 11L)          # Ile-de-France, descriptive
+r1   <- fit_france_utci_dlnm()
+
+saveRDS(list(cp = r1$cp, at = r1$at, mmt = r1$mmt, hot = r1$hot, cold = r1$cold,
+             rr_hot = r1$rr_hot, rr_cold = r1$rr_cold,
+             rr_hwd = r1$rr_hwd, rr_cwd = r1$rr_cwd,
+             rr_hwd_ci = r1$rr_hwd_ci, rr_cwd_ci = r1$rr_cwd_ci, lc = lc),
+        file.path(CACHE, "cache_ch1_france.rds"))
+
+knitr::kable(data.frame(
+  quantity = c("MMT (minimum-mortality UTCI)", "cumulative RR at P1 (cold)",
+               "cumulative RR at P99 (heat)", "heat-wave day RR", "cold-wave day RR",
+               "LC ages", "LC weeks"),
+  value = c(sprintf("%.2f C", r1$mmt),
+            sprintf("%.3f", r1$rr_cold), sprintf("%.3f", r1$rr_hot),
+            sprintf("%.4f [%.4f, %.4f]", r1$rr_hwd, r1$rr_hwd_ci[1], r1$rr_hwd_ci[2]),
+            sprintf("%.4f [%.4f, %.4f]", r1$rr_cwd, r1$rr_cwd_ci[1], r1$rr_cwd_ci[2]),
+            length(lc$ages), lc$weeks)),
+  caption = "France UTCI DLNM. Both wave-day terms are statistically indistinguishable from 1.")
+```
+
+```{r ch1-fig, eval=file.exists(file.path(DATA, "france_utci_weekly.rds")), fig.width=9, fig.height=4}
+op <- par(mfrow = c(1, 2), mar = c(4, 4, 2, 1))
+plot(r1$at, r1$cp$allRRfit, type = "l", lwd = 2, col = "firebrick",
+     xlab = "approximate UTCI (C)", ylab = "cumulative RR",
+     main = sprintf("Exposure-response (MMT = %.1f C)", r1$mmt))
+lines(r1$at, r1$cp$allRRlow, lty = 3); lines(r1$at, r1$cp$allRRhigh, lty = 3)
+abline(h = 1, col = "grey60"); abline(v = r1$mmt, lty = 2, col = "steelblue")
+plot(lc$ages, lc$lc$bx, type = "b", pch = 16, col = "steelblue",
+     xlab = "age", ylab = expression(beta[x]),
+     main = "Lee-Carter age sensitivity (Ile-de-France)")
+par(op)
+```
+
+# Weather, pollution and excess deaths: the XGBoost stage
+
+Robben, Antonio & Kleinow fit a Serfling Poisson baseline and then an XGBoost
+model of the deviation from it, driven by E-OBS weather and CAMS pollution. Their
+published analysis covers >550 European NUTS-3 regions; the numbers below are the
+thesis's own, on French NUTS-2 for ages 65+.
+
+```{r ch2-serfling}
+source(file.path(RDIR, "ch2_robben2025.R"))
+ser <- fit_serfling_baseline(file.path(DATA, "Df_nuts2_final.txt"))
+aug03 <- ser[ISOYear == 2003 & ISOWeek %in% 31:34,
+             .(excess = sum(excess), pscore = 100 * sum(excess) / sum(bDeaths))]
+knitr::kable(data.frame(
+  check = "August 2003 heatwave (weeks 31-34), French 65+",
+  excess_deaths = round(aug03$excess),
+  P_score = sprintf("%+.0f%%", aug03$pscore)),
+  caption = "The baseline exposes the 2003 heatwave as strong positive excess.")
+```
+
+```{r ch2-fig, fig.width=10, fig.height=4}
+fr <- ser[, .(pscore = 100 * sum(excess) / sum(bDeaths)), by = ISODate]
+ggplot(fr, aes(ISODate, pscore)) +
+  geom_hline(yintercept = 0, colour = "grey70") +
+  geom_line(linewidth = .3, colour = "steelblue") +
+  labs(x = NULL, y = "P-score (% excess)",
+       title = "France-wide weekly excess mortality (65+): 2003 heat, winter influenza peaks")
+```
+
+The Stage-2 model uses a custom Poisson objective with the Serfling baseline as
+offset, tuned by cross-validation blocked by year, then back-tested on 2019.
+
+```{r ch2-xgb, fig.width=10, fig.height=4.5}
+source(file.path(RDIR, "ch2_climate_features.R"))
+source(file.path(RDIR, "ch2_xgb.R"))
+xgb2 <- fit_xgb_ch2(with_pollution = TRUE)
+saveRDS(list(importance = xgb2$importance, best = xgb2$best, tune = xgb2$tune,
+             dev_gbm = xgb2$dev_gbm_2019, dev_base = xgb2$dev_base_2019,
+             dev_reduction = xgb2$dev_reduction),
+        file.path(CACHE, "cache_ch2_xgb.rds"))
+
+knitr::kable(data.frame(
+  quantity = c("tuned max_depth", "tuned nrounds", "features with non-zero gain",
+               "2019 back-test deviance - baseline", "2019 back-test deviance - XGBoost",
+               "deviance reduction"),
+  value = c(xgb2$best$max_depth, xgb2$best$nrounds, nrow(xgb2$importance),
+            round(xgb2$dev_base_2019, 1), round(xgb2$dev_gbm_2019, 1),
+            sprintf("%.2f%%", 100 * xgb2$dev_reduction))),
+  caption = "XGBoost Stage-2: blocked-year CV tuning and the 2019 back-test.")
+
+imp <- head(xgb2$importance, 12)
+op <- par(mar = c(4, 9, 2, 1))
+barplot(rev(imp$Gain), horiz = TRUE, names.arg = rev(imp$Feature), las = 1,
+        col = "steelblue", cex.names = 0.7, xlab = "gain",
+        main = "Top-12 feature importance (gain)")
+par(op)
+```
+
+```{r ch2-importance}
+knitr::kable(head(xgb2$importance, 15)[, .(Feature, Gain = round(Gain, 5),
+                                           Cover = round(Cover, 5))],
+             caption = "Top-15 features by gain. Temperature terms dominate; NO2 leads the pollutants.")
+```
+
+# Robben & Barigou (2025): the penalized DLNM Lee-Carter baseline
+
+Reconstructed on the paper's own data: a weekly LC-NB baseline driven by the
+article authors' engine, a temperature cross-basis and an influenza-exceedance
+arm (`R/ch3_temp_dlnm.R`, `R/ch3_robben_barigou.R`). Like E2, this needs the
+upstream LC-NB engine that is not redistributed here.
+
+```{r ch3-barigou, eval=have_repo_dl}
+source(file.path(RDIR, "ch3_robben_barigou.R"))
+r3 <- run_rep_ch3_barigou()
+knitr::kable(data.frame(
+  quantity = c("LC-NB fit seconds", "dispersion rho2", "chi95 (95% ref.)",
+               "ILI incidence at RR read-off", "DLNM reference temp",
+               "temperature P1 / P99", "RR at P1 (cold) / P99 (heat)",
+               "max lag (weeks)"),
+  value = c(round(r3$fit_secs, 1), round(r3$rho2), round(r3$chi95),
+            round(r3$hi, 1), sprintf("%.1f C", r3$ref),
+            sprintf("%.2f / %.2f C", r3$cold, r3$hot),
+            sprintf("%.3f / %.3f", r3$rr_cold, r3$rr_hot), r3$max_lag)),
+  caption = "Robben & Barigou (2025) replication baseline.")
+```
+
+```{r ch3-barigou-note, eval=!have_repo_dl, results='asis'}
+not_run("the upstream LC-NB engine (set THESIS_REPO_DL to a clone of the So et al. repository)",
+        "rep_ch3_barigou.csv")
+```
+
+# Deep sequence model on the mortality residuals
+
+So, Barigou & Robben add a Stage-2 deep sequence model on the residuals of a
+weekly LC-NB baseline. Stage 1 replicates the article on its own data and is
+excluded; its residual surface is shipped as `data/ch4_stage1_residuals.rds`, and
+the Stage-1 reference numbers below are carried forward, not re-fitted.
+
+```{r ch4-stage1-ref}
+s1 <- readRDS(file.path(CACHE, "cache_ch4_baseline_summary.rds"))
+knitr::kable(data.frame(
+  quantity = c("regions", "ages", "years", "Stage-1 fit seconds",
+               "train MSE(mxt)", "test MSE(mxt)"),
+  value = c(length(s1$region_names), length(s1$xv), nrow(s1$kappa2_full),
+            round(s1$fit_secs, 1),
+            sprintf("%.3e", s1$mse_train_mxt), sprintf("%.3e", s1$mse_test_mxt)),
+  note = c("", "", "", "", "carried forward (Stage 1 not re-fitted here)", "")),
+  caption = "Stage-1 LC-NB reference. Published comparators: 3.13e-4 train, 1.65e-4 test.")
+```
+
+```{r ch4-stage2, eval=have_keras}
+source(file.path(RDIR, "ch4_stage2.R"))
+r4 <- fit_ch4_cnn_lstm()          # base = NULL -> reads the shipped residual cache
+saveRDS(list(mse_dl = r4$mse_dl, mse_base = r4$mse_base, reduction = r4$reduction,
+             n_train = r4$n_train, n_test = r4$n_test),
+        file.path(CACHE, "cache_ch4_stage2.rds"))
+knitr::kable(data.frame(
+  quantity = c("train sequences", "test sequences",
+               "residual MSE - Stage 1 alone", "residual MSE - CNN-LSTM",
+               "MSE reduction"),
+  value = c(r4$n_train, r4$n_test,
+            sprintf("%.4e", r4$mse_base), sprintf("%.4e", r4$mse_dl),
+            sprintf("%.2f%%", 100 * r4$reduction))),
+  caption = "Stage-2 CNN-LSTM on the Stage-1 residuals.")
+```
+
+```{r ch4-stage2-note, eval=!have_keras, results='asis'}
+not_run("a working keras3/TensorFlow backend", "rep_ch4_so.csv",
+        keys = c("stage2_mse_baseline","stage2_mse_deep","stage2_reduction",
+                 "stage2_reduction_pct","stage2_n_train","stage2_n_test"))
+```
+
+# The benchmark: six models on common ground
+
+This is the thesis's own contribution rather than any paper's. The four studies
+each add a climate stage to a mortality baseline, but on different geographies,
+baselines and scoring, so their "the climate stage adds X" claims are not
+comparable. Here every method sees the same French data, the same shared LC-NB
+baseline and the same test set, and predicts the **deviation** from that
+baseline, so the comparison isolates the climate stage.
+
+Protocol: 12 régions, both sexes, ages 50+, weekly 2013–2019; train 2013–2017,
+test 2018–2019; Negative-Binomial predictive draws with a dispersion estimated
+identically for every model; scored by CRPS, RMSE, MAE, Poisson deviance, and the
+calibration pair PICP/MPIW.
+
+```{r bench-protocol}
+bd <- readRDS(file.path(DATA, "bench_data.rds"))
+knitr::kable(data.frame(
+  quantity = c("regions", "train rows", "test rows", "train years", "test years",
+               "observed test deaths", "baseline test deaths",
+               "mean |log deviation| train", "mean |log deviation| test"),
+  value = c(uniqueN(bd$region), sum(bd$set == "train"), sum(bd$set == "test"),
+            paste(range(bd[set == "train", ISOYear]), collapse = "-"),
+            paste(range(bd[set == "test",  ISOYear]), collapse = "-"),
+            bd[set == "test", sum(deaths)], round(bd[set == "test", sum(bDeaths)]),
+            round(bd[set == "train", mean(abs(log(deaths / bDeaths)))], 4),
+            round(bd[set == "test",  mean(abs(log(deaths / bDeaths)))], 4))),
+  caption = "Benchmark protocol, read off the shipped panel.")
+```
+
+```{r bench-run}
+source(file.path(RDIR, "bench_models.R"))
+source(file.path(RDIR, "bench_score.R"))
+source(file.path(RDIR, "run_bench.R"))
+bench_both <- run_bench()                       # writes both caches
+bench <- bench_both$area; pw <- bench_both$popw
+tab <- bench$tab
+knitr::kable(
+  tab[, .(Model = model, RMSE = round(RMSE, 2), MAE = round(MAE, 2),
+          `Poisson dev` = round(PoisDev, 3), CRPS = round(CRPS, 3),
+          `PICP 90%` = round(PICP90, 3), MPIW = round(MPIW, 1),
+          `CRPS skill %` = round(CRPS_skill_pct, 2))],
+  caption = "Test-set (2018-2019) scores over the 12 regions, ranked by CRPS (lower is better).")
+```
+
+```{r bench-skill, fig.width=9, fig.height=4}
+op <- par(mfrow = c(1, 2), mar = c(4, 9, 2, 1))
+s <- tab[order(CRPS_skill_pct)]
+barplot(s$CRPS_skill_pct, horiz = TRUE, names.arg = s$model, las = 1,
+        col = ifelse(s$CRPS_skill_pct > 0, "seagreen", "grey70"),
+        cex.names = 0.75, xlab = "CRPS skill vs LC-NB baseline (%)",
+        main = "Probabilistic skill")
+par(mar = c(4, 9, 2, 1))
+barplot(tab$PICP90, horiz = TRUE, names.arg = tab$model, las = 1,
+        col = "steelblue", cex.names = 0.75, xlim = c(0, 1),
+        xlab = "90% interval coverage (PICP)", main = "Calibration")
+abline(v = 0.90, lty = 2, col = "firebrick")
+par(op)
+```
+
+Every climate stage buys sharpness at the cost of coverage: the baseline is
+well-calibrated by construction, the climate models are not.
+
+```{r bench-map, eval=have_shp, fig.width=9, fig.height=5}
+# ch3_temp_dlnm.R attaches terra, whose shift() masks data.table's. The
+# extensions below rely on data.table::shift for the lag columns, so terra is
+# detached again at the end of this chunk.
+source(file.path(RDIR, "ch3_temp_dlnm.R"))       # region12_polygons()
+byreg  <- bench$byreg
+base_r <- byreg[grepl("baseline", model, ignore.case = TRUE), .(region, base = CRPS)]
+best_model <- tab[!grepl("baseline", model, ignore.case = TRUE)][1, model]
+best_r <- merge(byreg[model == best_model], base_r, by = "region")
+best_r[, skill := 100 * (1 - CRPS / base)]
+polys <- sf::st_as_sf(region12_polygons())
+polys$region <- as.integer(polys$region)
+polys <- merge(polys, best_r[, .(region, skill)], by = "region")
+plot(polys["skill"], main = paste0("Per-region CRPS skill vs baseline: ", best_model),
+     pal = function(n) hcl.colors(n, "Green-Brown", rev = TRUE), lwd = 0.4)
+
+for (p in c("package:terra", "package:sf"))
+  if (p %in% search()) detach(p, character.only = TRUE, unload = FALSE)
+```
+
+## Area- versus population-weighted exposures
+
+The papers population-weight their gridded exposures; the benchmark above used
+area weighting. Re-running the identical models on population-weighted exposures
+isolates the effect of that choice.
+
+```{r bench-weighting}
+cmp <- merge(tab[, .(model, CRPS_area = CRPS, skill_area = CRPS_skill_pct)],
+             pw$tab[, .(model, CRPS_pop = CRPS, skill_pop = CRPS_skill_pct)], by = "model")
+cmp[, `:=`(dCRPS = round(CRPS_pop - CRPS_area, 3),
+           dSkill = round(skill_pop - skill_area, 2))]
+setorder(cmp, CRPS_pop)
+knitr::kable(cmp[, .(Model = model, `CRPS area` = round(CRPS_area, 3),
+                     `CRPS pop` = round(CRPS_pop, 3), `d CRPS` = dCRPS,
+                     `skill area %` = round(skill_area, 2),
+                     `skill pop %` = round(skill_pop, 2), `d skill` = dSkill)],
+             caption = "Same models, area- vs population-weighted exposures.")
+
+# how much the exposure itself moves
+bdp <- readRDS(file.path(DATA, "bench_data_popw.rds"))
+tw  <- merge(bd[,  .(tavg_area = mean(tavg)), by = region],
+             bdp[, .(tavg_pop  = mean(tavg)), by = region], by = "region")
+tw[, delta_degC := round(tavg_pop - tavg_area, 2)]
+knitr::kable(tw[order(-delta_degC)],
+             caption = "Regional mean temperature under the two weightings.")
+```
+
+Population weighting moves the *exposure* substantially where people and terrain
+diverge, but barely moves out-of-sample *skill*: each model simply refits to
+whichever representation it is given.
+
+## The penalised DLNM
+
+"Penalised DLNM" names two different objects in this literature, and both are
+fitted here so that what each penalty buys can be measured separately.
+
+The **marginal** penalty is the construction of Gasparrini et al. (2017):
+second-order difference penalties on the exposure margin and on the lag margin of
+a deliberately over-parameterised P-spline cross-basis, with the two smoothing
+parameters chosen by REML. `dlnm::cbPen()` supplies the penalty matrices and
+`mgcv::gam()` does the fitting through `paraPen`. Nothing here is a knot choice:
+the penalty, not the knot count, is what sets smoothness.
+
+The **spatial** penalty is the one Robben and Barigou (2025, eq. 4.3) actually
+mean by the word. It places one penalty per cross-basis column as a quadratic
+form over the *région* dimension, `S = I_Q %x% L`, with `L` the Laplacian of the
+adjacency graph. Its null space is the constant-across-régions direction, so a
+large smoothing parameter recovers a single pooled exposure-response curve and a
+small one recovers twelve independent ones. It leaves the margins unpenalised.
+
+Both keep the two-stage structure of the unpenalised fit, so within each pair the
+penalty is the only thing that changes.
+
+```{r pdlnm-fits}
+pd_marg <- .fit_pdlnm(bd, "marginal", "Penalised DLNM (marginal)")
+pd_spat <- .fit_pdlnm(bd, "spatial",  "Penalised DLNM (spatial)")
+
+# refit locally to expose the smoothing parameters and effective dimension
+.pdlnm_diag <- function(penalty) {
+  tr <- which(bd$set == "train")
+  mf <- data.frame(deaths = bd$deaths, bDeaths = pmax(bd$bDeaths, 1e-6),
+                   reg = factor(bd$region))
+  if (penalty == "marginal") {
+    cb <- crossbasis(bd$tavg, lag = 4, argvar = list(fun = "ps", df = 10),
+                     arglag = list(fun = "ps", df = 6), group = bd$region)
+    mf$cb <- cb
+    m <- mgcv::gam(deaths ~ cb + reg + offset(log(bDeaths)),
+                   paraPen = list(cb = cbPen(cb)), family = quasipoisson(),
+                   data = mf, subset = tr, method = "REML")
+  } else {
+    cb <- crossbasis(bd$tavg, lag = 4,
+                     argvar = list(fun = "bs", degree = 3,
+                                   knots = quantile(bd$tavg[tr], c(.1, .9), na.rm = TRUE)),
+                     arglag = list(fun = "ns", knots = logknots(4, 2)), group = bd$region)
+    lap <- .region_laplacian(bd$region, readRDS(file.path(DATA, "region12_adjacency_FR.rds")))
+    Q <- ncol(cb); R <- length(lap$regs)
+    Ind <- outer(as.character(bd$region), lap$regs, "==") * 1
+    X <- do.call(cbind, lapply(seq_len(Q), function(q) cb[, q] * Ind))
+    colnames(X) <- paste0("q", rep(seq_len(Q), each = R), "r", rep(lap$regs, times = Q))
+    mf$X <- X
+    m <- mgcv::gam(deaths ~ X + reg + offset(log(bDeaths)),
+                   paraPen = list(X = list(kronecker(diag(Q), lap$L))),
+                   family = quasipoisson(), data = mf, subset = tr, method = "REML")
+  }
+  list(m = m, cb = cb, mf = mf)
+}
+dg_marg <- .pdlnm_diag("marginal"); dg_spat <- .pdlnm_diag("spatial")
+
+knitr::kable(data.frame(
+  fit = c("marginal (exposure)", "marginal (lag)", "spatial (Laplacian)"),
+  smoothing_parameter = signif(c(dg_marg$m$sp, dg_spat$m$sp), 4),
+  effective_df = round(c(sum(dg_marg$m$edf), NA, sum(dg_spat$m$edf)), 1)),
+  caption = "Selected smoothing parameters and effective dimension.")
+```
+
+The fitted exposure-response curves, penalised against unpenalised, all centred
+on the training mean and drawn only over the observed temperature support:
+extrapolating a fixed-knot B-spline past its boundary knots is what produces the
+implausible tail risks that motivate penalising in the first place.
+
+```{r pdlnm-curves, fig.width=9, fig.height=4.5}
+tr <- which(bd$set == "train")
+cen <- mean(bd$tavg[tr])
+AT  <- seq(ceiling(min(bd$tavg, na.rm = TRUE)), floor(max(bd$tavg, na.rm = TRUE)), by = 0.5)
+
+# unpenalised reference, same two-stage structure
+cbU <- crossbasis(bd$tavg, lag = 4,
+                  argvar = list(fun = "bs", degree = 3,
+                                knots = quantile(bd$tavg[tr], c(.1, .9), na.rm = TRUE)),
+                  arglag = list(fun = "ns", knots = logknots(4, 2)), group = bd$region)
+mfU <- data.frame(deaths = bd$deaths, bDeaths = pmax(bd$bDeaths, 1e-6),
+                  reg = factor(bd$region)); mfU$cb <- cbU
+mU <- glm(deaths ~ cb + reg + offset(log(bDeaths)), family = quasipoisson(),
+          data = mfU, subset = tr)
+
+bU <- .cb_block(mU, cbU); bM <- .cb_block(dg_marg$m, dg_marg$cb)
+# spatial: average the région-specific coefficients back to a pooled curve
+cfS <- coef(dg_spat$m); Qs <- ncol(dg_spat$cb)
+ixS <- grep("^X", names(cfS)); Rs <- length(ixS) / Qs
+Amat <- matrix(0, nrow = Qs, ncol = length(cfS))
+for (q in seq_len(Qs)) Amat[q, ixS[((q - 1) * Rs + 1):(q * Rs)]] <- 1 / Rs
+
+cps <- list(
+  Unpenalised = crosspred(cbU, coef = bU$coef, vcov = bU$vcov, model.link = "log", cen = cen, at = AT),
+  `Penalised (marginal)` = crosspred(dg_marg$cb, coef = bM$coef, vcov = bM$vcov,
+                                     model.link = "log", cen = cen, at = AT),
+  `Penalised (spatial)`  = crosspred(dg_spat$cb, coef = as.numeric(Amat %*% cfS),
+                                     vcov = Amat %*% vcov(dg_spat$m) %*% t(Amat),
+                                     model.link = "log", cen = cen, at = AT))
+cols <- c("grey35", "darkorange3", "steelblue4")
+op <- par(mfrow = c(1, 2), mar = c(4, 4, 2, 1))
+plot(AT, cps[[1]]$allRRfit, type = "n", ylim = range(sapply(cps, function(z) z$allRRfit)),
+     xlab = "Weekly mean temperature (C)", ylab = "Cumulative relative risk",
+     main = "Exposure-response, lag 0-4")
+abline(h = 1, col = "grey80")
+for (k in seq_along(cps)) lines(AT, cps[[k]]$allRRfit, col = cols[k], lwd = 2)
+legend("top", names(cps), col = cols, lwd = 2, bty = "n", cex = 0.8)
+plot(AT, cps[[1]]$allRRhigh - cps[[1]]$allRRlow, type = "n",
+     ylim = range(sapply(cps, function(z) z$allRRhigh - z$allRRlow)),
+     xlab = "Weekly mean temperature (C)", ylab = "Width of the 95% interval",
+     main = "Estimation uncertainty")
+for (k in seq_along(cps)) lines(AT, cps[[k]]$allRRhigh - cps[[k]]$allRRlow, col = cols[k], lwd = 2)
+par(op)
+```
+
+Finally, the point of penalising. The unpenalised fit has to be told where to put
+its knots, and the minimum-mortality temperature it reports moves a long way with
+that choice while its forecast skill barely moves at all. The penalised fit has
+no knots to place, and the analogous free choice, the dimension of the basis,
+leaves both quantities essentially where they were.
+
+```{r pdlnm-sensitivity}
+score_one <- function(mu_te, mu_tr) {
+  set.seed(20260805)
+  sz <- .nb_size(bd$deaths[tr], mu_tr)
+  dm <- matrix(rnbinom(length(mu_te) * 1000L, size = sz, mu = rep(mu_te, 1000L)),
+               nrow = length(mu_te))
+  mean(scoringRules::crps_sample(y = bd$deaths[bd$set == "test"], dat = dm))
+}
+te <- which(bd$set == "test")
+
+unpen_row <- function(kn) {
+  cb <- crossbasis(bd$tavg, lag = 4,
+                   argvar = list(fun = "bs", degree = 3,
+                                 knots = quantile(bd$tavg[tr], kn, na.rm = TRUE)),
+                   arglag = list(fun = "ns", knots = logknots(4, 2)), group = bd$region)
+  mf <- data.frame(deaths = bd$deaths, bDeaths = pmax(bd$bDeaths, 1e-6),
+                   reg = factor(bd$region)); mf$cb <- cb
+  m <- glm(deaths ~ cb + reg + offset(log(bDeaths)), family = quasipoisson(), data = mf, subset = tr)
+  b <- .cb_block(m, cb)
+  cp <- crosspred(cb, coef = b$coef, vcov = b$vcov, model.link = "log", cen = cen, at = AT)
+  data.table(fit = "unpenalised", choice = paste("knots", paste(kn, collapse = "/")),
+             CRPS = score_one(predict(m, newdata = mf[te, ], type = "response"),
+                              predict(m, newdata = mf[tr, ], type = "response")),
+             MMT = AT[which.min(cp$allRRfit)])
+}
+pen_row <- function(vd) {
+  cb <- crossbasis(bd$tavg, lag = 4, argvar = list(fun = "ps", df = vd),
+                   arglag = list(fun = "ps", df = 6), group = bd$region)
+  mf <- data.frame(deaths = bd$deaths, bDeaths = pmax(bd$bDeaths, 1e-6),
+                   reg = factor(bd$region)); mf$cb <- cb
+  m <- mgcv::gam(deaths ~ cb + reg + offset(log(bDeaths)), paraPen = list(cb = cbPen(cb)),
+                 family = quasipoisson(), data = mf, subset = tr, method = "REML")
+  b <- .cb_block(m, cb)
+  cp <- crosspred(cb, coef = b$coef, vcov = b$vcov, model.link = "log", cen = cen, at = AT)
+  data.table(fit = "penalised", choice = paste("basis df", vd),
+             CRPS = score_one(predict(m, newdata = mf[te, ], type = "response"),
+                              predict(m, newdata = mf[tr, ], type = "response")),
+             MMT = AT[which.min(cp$allRRfit)])
+}
+sens <- rbindlist(c(
+  lapply(list(c(.1, .9), c(.05, .95), c(.25, .5, .75), c(1/3, 2/3)), unpen_row),
+  lapply(c(6L, 8L, 10L, 14L, 20L), pen_row)))
+knitr::kable(sens[, .(fit, choice, CRPS = round(CRPS, 3), MMT)],
+             caption = "What the free specification choice moves, penalised and not.")
+knitr::kable(sens[, .(`MMT range (C)` = round(diff(range(MMT)), 1),
+                      `CRPS range` = round(diff(range(CRPS)), 3)), by = fit],
+             caption = "Spread induced by the free choice.")
+```
+
+## The seed noise floor
+
+The deep models are re-fit under five seeds to measure how much of their apparent
+skill is training stochasticity. This is what licenses the tolerance used when
+comparing the reproduced numbers against the report.
+
+```{r bench-seeds, eval=have_keras && RUN_SEED_STUDY}
+seeds <- c(1L, 42L, 624L, 1234L, 2020L)
+seed_rows <- rbindlist(lapply(seeds, function(sd) {
+  set.seed(20260805)
+  res <- list(cnn = .fit_deep(bd, "CNN-LSTM", graph = FALSE, seed = sd),
+              gnn = .fit_deep(bd, "GNN-LSTM (graph-smoothed)", graph = TRUE, seed = sd))
+  sc <- score_bench(c(list(m_baseline(bd)), res))
+  sc[!grepl("baseline", model), .(seed = sd, model, CRPS, CRPS_skill_pct)]
+}))
+saveRDS(seed_rows, file.path(CACHE, "cache_bench_seeds.rds"))
+knitr::kable(seed_rows[, .(mean_CRPS = round(mean(CRPS), 3), sd_CRPS = round(sd(CRPS), 4),
+                           min_CRPS = round(min(CRPS), 3), max_CRPS = round(max(CRPS), 3),
+                           sd_skill_pt = round(sd(CRPS_skill_pct), 3)), by = model],
+             caption = "Five-seed spread of the deep models.")
+```
+
+```{r bench-seeds-note, eval=!(have_keras && RUN_SEED_STUDY), results='asis'}
+not_run("RUN_SEED_STUDY=TRUE and a keras backend (about 20 minutes on CPU)",
+        "bench_deep_seeds.csv")
+```
+
+# Extensions
+
+## E9 — is the LC-NB baseline the right yardstick?
+
+Every skill figure in the thesis is quoted against the LC-NB baseline. If that
+baseline were unusually weak, the gains would be an artefact of the comparator.
+E9 scores a textbook seasonal Lee–Carter fitted by SVD against it.
+
+```{r ext-e9}
+source(file.path(RDIR, "ext_models.R"))
+source(file.path(RDIR, "ext_basic_lc.R"))
+e9 <- run_ext_basic_lc()
+knitr::kable(e9$scores[, .(window, model, CRPS = round(CRPS, 3), RMSE = round(RMSE, 1),
+                           PICP90 = round(PICP90, 3), skill = round(CRPS_skill_pct, 2))],
+             caption = "E9: textbook seasonal LC vs the wLC-NB baseline, both windows.")
+```
+
+## E3 and E6 — model comparison, age bands, sensitivity
+
+Three parts, cached separately because Part A carries the slow network fits:
+**A** compares the models on common rows in a warm-tested and a cold-tested
+window; **B** repeats the comparison in five age bands; **C** sweeps the DLNM
+specification (lag length, knots, basis, ablations) to test whether the
+minimum-mortality temperature is actually identified.
+
+```{r ext-e36}
+Sys.setenv(EXT_RUN_NN = as.character(have_keras))
+source(file.path(RDIR, "ext_dlnm_exp.R"))
+e36 <- run_ext_dlnm_exp()
+knitr::kable(e36$A$scores[, .(window, model, n, CRPS = round(CRPS, 3),
+                              RMSE = round(RMSE, 1), PICP90 = round(PICP90, 3),
+                              skill = round(CRPS_skill_pct, 2))],
+             caption = "E3 Part A: model comparison on common rows.")
+knitr::kable(e36$A$curves[, .(window, MMT = round(MMT, 2),
+                              RR_cold = round(RR_cold, 3), RR_hot = round(RR_hot, 3))],
+             caption = "E3 Part A: exposure-response summary.")
+```
+
+```{r ext-e3b}
+knitr::kable(e36$B[, .(window, band, deaths_pw = round(deaths_pw, 1),
+                       MMT = round(MMT, 2), RR_cold = round(RR_cold, 3),
+                       RR_hot = round(RR_hot, 3), skill = round(skill, 2))],
+             caption = "E3 Part B: the cold arm steepens with age; skill falls with it.")
+```
+
+### Part B2 — relative risk as a function of age
+
+The five bands above are *cumulative*: 50+ contains 65+ contains 75+ contains
+85+. They are a set of nested populations, not an age axis, so nothing can be
+plotted against age from them. Part B2 repeats the identical fits on the **ten
+disjoint five-year groups** the per-age panel carries (50–54 … 90–94, 95+) and
+keeps the whole fitted RR(T) curve for each, so the age gradient is a curve
+rather than four overlapping summaries.
+
+```{r ext-e3b2}
+knitr::kable(e36$B2$tab[, .(window, age, band, deaths_pw = round(deaths_pw, 1),
+                            MMT = round(MMT, 2), RR_cold = round(RR_cold, 3),
+                            RR_hot = round(RR_hot, 3), skill = round(skill, 2))],
+             caption = "E3 Part B2: relative risk over ten disjoint five-year age groups.")
+```
+
+```{r ext-e3b2-fig, fig.width=10, fig.height=4.5}
+B2 <- e36$B2
+op <- par(mfrow = c(1, 2), mar = c(4, 4.2, 2.4, 1))
+cols <- c(warm = "#c0392b", cold = "#1f77b4")
+plot(NA, xlim = range(B2$tab$age),
+     ylim = range(c(B2$tab$RR_cold, B2$tab$RR_hot)),
+     xlab = "age (lower edge of the five-year group)",
+     ylab = "relative risk vs MMT", main = "RR by age")
+abline(h = 1, col = "grey70", lty = 2)
+for (w in names(cols)) {
+  s <- B2$tab[window == w][order(age)]
+  lines(s$age, s$RR_cold, col = cols[[w]], lwd = 2)
+  lines(s$age, s$RR_hot,  col = cols[[w]], lwd = 2, lty = 3)
+}
+legend("topleft", c("cold arm (P1)", "heat arm (P99)"), lty = c(1, 3),
+       lwd = 2, bty = "n", cex = .8)
+s <- B2$rr[window == "warm" & spec == "dlnm" & is.finite(RR)]
+ages <- sort(unique(s$age)); pal <- hcl.colors(length(ages), "Viridis")
+plot(NA, xlim = range(s$tavg), ylim = quantile(s$RR, c(0, .999)),
+     xlab = "weekly mean temperature (C)", ylab = "relative risk vs MMT",
+     main = "Full RR(T) curve per age group (warm window)")
+abline(h = 1, col = "grey70", lty = 2)
+for (i in seq_along(ages)) lines(s[age == ages[i]]$tavg, s[age == ages[i]]$RR,
+                                 col = pal[i], lwd = 2)
+legend("top", c(sprintf("%d-%d", head(ages, -1), head(ages, -1) + 4), "95+"),
+       col = pal, lwd = 2, bty = "n", cex = .65, ncol = 2)
+par(op)
+```
+
+```{r ext-e6c}
+knitr::kable(e36$C[, .(window, kind, tag, CRPS = round(CRPS, 3), skill = round(skill, 2),
+                       PICP = round(PICP, 3), MMT = round(MMT, 2),
+                       RR_cold = round(RR_cold, 3))],
+             caption = "E6: specification sweep. Skill barely moves while the MMT swings bimodally.")
+```
+
+## E5 — DLNM versus neural network outside the observed range
+
+Both model families fit the observed data comparably. They disagree violently
+about what happens outside it, which matters for anything projected forward.
+
+```{r ext-e5}
+source(file.path(RDIR, "ext_extrapolation.R"))
+e5 <- run_ext_extrapolation()
+knitr::kable(e5$cmp, caption = "E5: cost of removing the autoregressive residual inputs.")
+```
+
+## E4 — a CMIP5 RCP8.5 projection
+
+The exposure–response curve is pushed through a bias-corrected climate
+projection at fixed demography, so the only thing moving is temperature.
+
+```{r ext-e4}
+source(file.path(RDIR, "ext_cmip5.R"))
+e4 <- run_ext_cmip5()
+knitr::kable(e4$A[, .(period, n_weeks, mean_T = round(mean_T, 2),
+                      att_total_per_yr = round(att_total_per_yr),
+                      att_heat_per_yr = round(att_heat_per_yr),
+                      att_cold_per_yr = round(att_cold_per_yr),
+                      max_T = round(max_T, 1), weeks_above_hist_max)],
+             caption = "E4: attributable deaths per year under observed, bias-corrected historical, and RCP8.5 climate.")
+```
+
+### The same projection as a percentage change in mortality
+
+Demography is fixed at the 2015–2019 régional week-of-year means by design, so
+exposure does not move and the percentage change in projected deaths **is** the
+percentage change in the all-ages central mortality rate $m$. No refit is needed
+to get there; $q = 1 - e^{-m}$ follows under a constant force of mortality.
+
+```{r ext-e4-rates}
+knitr::kable(e4$A[, .(period,
+                      exposure_per_yr = round(expo_per_yr),
+                      deaths_per_yr = round(deaths_per_yr),
+                      m = signif(m_all, 5), q = signif(q_all, 5),
+                      `m %vs hist-bc` = round(pct_change_m_vs_hist_bc, 2),
+                      `m %vs observed` = round(pct_change_m_vs_observed, 2),
+                      `q %vs hist-bc` = round(pct_change_q_vs_hist_bc, 2))],
+             caption = "E4: all-ages (50+) central mortality rate and death probability, demography fixed.")
+```
+
+```{r ext-e4-rates-pen}
+knitr::kable(e4$A_pen[, .(period, m = signif(m_all, 5), q = signif(q_all, 5),
+                          `m %vs hist-bc` = round(pct_change_m_vs_hist_bc, 2),
+                          `m %vs observed` = round(pct_change_m_vs_observed, 2))],
+             caption = "E4: the same rate change under the penalised exposure-response.")
+```
+
+### Age-specific rates and death probabilities
+
+Relative risk rises steeply with age, so a single population-average RR would
+misallocate the change. Each five-year group is projected with **its own** RR(T)
+curve from Part B2 and its own fixed exposure and baseline.
+
+```{r ext-e4-agex}
+knitr::kable(e4$A_agex[key == "cmip5_rcp85"][order(age),
+               .(age, mmt = round(mmt, 1),
+                 exposure = round(expo_per_yr),
+                 deaths_per_yr = round(deaths_per_yr),
+                 m_x = signif(m_x, 4), q_x = signif(q_x, 4),
+                 `m %vs hist-bc` = round(pct_change_m_vs_hist_bc, 2),
+                 `q %vs hist-bc` = round(pct_change_q_vs_hist_bc, 2),
+                 `m %vs observed` = round(pct_change_m_vs_observed, 2))],
+             caption = "E4: RCP8.5 2031-2045, per five-year age group.")
+```
+
+## E2 — how many years of history does Lee–Carter need?
+
+The shared benchmark is confined to 2013–2019, which gives the baseline only five
+years of training history. E2 quantifies what that costs by refitting on windows
+of increasing length, all ending in 2017, against the same test biennium. This is
+the one included analysis that needs the article authors' LC-NB engine.
+
+```{r ext-e2, eval=have_repo_dl}
+source(file.path(RDIR, "ext_lc_datareq.R"))
+e2 <- run_ext_lc_datareq()
+knitr::kable(e2[, .(L, fit_from, n_diffs, drift = round(drift, 4),
+                    se_drift = round(se_drift, 4), `|t|` = round(abs(drift_t), 2),
+                    CRPS = round(CRPS, 3), RMSE = round(RMSE, 1),
+                    PICP90 = round(PICP90, 3), bias_pct = round(bias_pct, 2))],
+             caption = "E2: the drift that carries the forecast is estimated from L-1 differences.")
+```
+
+The seasonal component is **not** a cheap cos–sin harmonic. In `fit701M.nb` it is
+`beta3[x] * kappa3[w, r]` with `kappa3` a free 52-by-région matrix, estimated in
+the same iterative likelihood ("Stage 1K3") as the annual index `kappa2`
+("Stage 1K2"): trend and season are fitted *jointly*, so a short window degrades
+both at once and they cannot be given independent data budgets in advance. They
+can, however, be measured separately after the fact — each window's fitted
+weekly seasonal surface against the 28-year one, on the log-mortality scale and
+in the normalisation-invariant form `mean_x(beta3[x]) * kappa3[w, r]`.
+
+```{r ext-e2-seasonal, eval=have_repo_dl}
+knitr::kable(e2[, .(L, n_seas_par, seas_amp_log = round(seas_amp_log, 4),
+                    cor_vs_28 = round(seas_cor_vs_28, 5),
+                    maxdev_vs_28 = round(seas_maxdev_vs_28, 4),
+                    rmsd_vs_28 = round(seas_rmsd_vs_28, 4),
+                    amp_ratio_vs_28 = round(seas_amp_ratio_vs_28, 4))],
+             caption = "E2: stability of the free weekly seasonal factor, measured separately from the trend.")
+```
+
+```{r ext-e2-note, eval=!have_repo_dl, results='asis'}
+not_run("the upstream LC-NB engine (set THESIS_REPO_DL to a clone of the So et al. repository)",
+        "ext_lc_datareq.csv")
+```
+
+```{r ext-figures, eval=all(file.exists(file.path(CACHE, c("cache_ext_dlnm_exp.rds", "cache_ext_lc_datareq.rds", "cache_ext_cmip5.rds"))))}
+source(file.path(RDIR, "ext_figures.R"))
+list.files(OUT, pattern = "\\.png$")
+```
+
+# Verification against the report
+
+Every number in the thesis PDF is anchored to `manifest_ref/`. This section
+re-emits the manifest from the results just computed and diffs it against the
+frozen reference, classifying each value by how reproducible it can be:
+deterministic fits must match to 1e-6, XGBoost to 1e-4 (its reduction order
+depends on the thread count), and the neural nets are judged against the
+five-seed noise floor measured above, because a different backend cannot be
+expected to reproduce them exactly.
+
+```{r verify-manifest}
+source(file.path(RDIR, "verify_manifest.R"))
+vm <- verify_manifest(root = ROOT)
+knitr::kable(vm$rollup, caption = "Verification roll-up by manifest file.")
+```
+
+```{r verify-detail}
+bad <- vm$diff[verdict == "OUTSIDE_TOL"]
+if (nrow(bad)) {
+  knitr::kable(bad[order(-abs(rel_delta))][1:min(40, .N)],
+               caption = "Values outside tolerance (investigate these).")
+} else cat("No value fell outside its tolerance.\n")
+```
+
+```{r verify-invariants}
+knitr::kable(vm$invariants,
+             caption = "Qualitative invariants that must hold whatever the backend noise.")
+```
+
+# Session information
+
+```{r sessioninfo, cache=FALSE}
+sessionInfo()
+```
